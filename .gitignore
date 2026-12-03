@@ -1,0 +1,31 @@
+# dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# next.js
+.next/
+out/
+
+# production
+*.log
+
+# env
+.env
+.env*.local
+
+# misc
+.DS_Store
+*.pem
+
+# build artifacts
+tsconfig.tsbuildinfo
+
+# temporary benchmark & test outputs
+_bench*
+.pbt/
+stats.js
+
+# IDE
+.vscode/
+.idea/
