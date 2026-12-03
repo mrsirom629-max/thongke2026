@@ -4,25 +4,24 @@ import * as nn from '../../lib/nn';
 import * as graph from '../../lib/graph';
 import * as constants from '../../lib/constants';
 import * as minhngoc from '../../lib/minhngoc';
-import * as date from '../../lib/date';
+import * as masterdata from '../../lib/masterdata';
+import * as reconcile from '../../lib/reconcile';
+import { scoreForecast } from '../../lib/forecast';
 import * as ensemble from '../../lib/ensemble';
 
 async function main() {
-  const props = [
+  const props: Array<{
+    name: string;
+    test: (rng: () => number, assert: (cond: boolean, msg: string) => void) => void | Promise<void>;
+  }> = [
     {
       name: 'PT‑01: lotoOf length=18 & all ^\\d{2}$',
       test(rng, assert) {
-        const prizes: any = {
-          tam: Array.from({ length: 3 }, () => randomLoto(rng)),
-          bay: Array.from({ length: 4 }, () => randomLoto(rng)),
-          sau: Array.from({ length: 4 }, () => randomLoto(rng)),
-          nam: Array.from({ length: 6 }, () => randomLoto(rng)),
-          tu: Array.from({ length: 4 }, () => randomLoto(rng)),
-          ba: Array.from({ length: 2 }, () => randomLoto(rng)),
-          nhi: Array.from({ length: 2 }, () => randomLoto(rng)),
-          nhat: [randomLoto(rng)],
-          db: [randomLoto(rng)],
-        };
+        // Số giải mỗi hạng theo PRIZE_COUNTS (XSMN chuẩn: 18 giải/đài).
+        const prizes: any = {};
+        for (const [k, c] of Object.entries(constants.PRIZE_COUNTS)) {
+          prizes[k] = Array.from({ length: c }, () => randomLoto(rng));
+        }
         const result = stats.lotoOf(prizes);
         assert(result.length === 18, `length ${result.length} ≠ 18`);
         assert(result.every(s => /^\d{2}$/.test(s)), `invalid loto ${result.find(s => !/^\d{2}$/.test(s))}`);
@@ -33,9 +32,14 @@ async function main() {
       test(rng, assert) {
         const total = Object.values(constants.PRIZE_COUNTS).reduce((a, b) => a + b, 0);
         assert(total === 18, `total prize counts ${total} ≠ 18`);
-        const sumDigits = Object.values(constants.PRIZE_DIGITS).reduce((a, b) => a + b, 0);
-        assert(sumDigits === 36, `total digits ${sumDigits} ≠ 36`);
-        const mbTotal = Object.values(constants.MB_PRIZE_SPEC).reduce((a, b) => a + b, 0);
+        // Tổng số chữ số đầy đủ: 6+5+5+2×5+7×5+4+3×4+3+2 = 82; mỗi giải đóng góp
+        // 2 chữ số lô tô → 18×2 = 36 chữ số lô tô/ngày.
+        const sumDigits = Object.entries(constants.PRIZE_DIGITS).reduce(
+          (a, [k, d]) => a + (constants.PRIZE_COUNTS[k] ?? 0) * d, 0);
+        assert(sumDigits === 82, `total digits ${sumDigits} ≠ 82`);
+        const lotoDigits = total * 2;
+        assert(lotoDigits === 36, `loto digits ${lotoDigits} ≠ 36`);
+        const mbTotal = Object.values(constants.MB_PRIZE_SPEC).reduce((a, b) => a + b.count, 0);
         assert(mbTotal === 27, `MB total ${mbTotal} ≠ 27`);
       },
     },
@@ -58,21 +62,23 @@ async function main() {
     {
       name: 'PT‑04: schedule weekday mapping covers all 7 days',
       test(rng, assert) {
-        const seen = new Set<number>();
-        for (const arr of Object.values(constants.XSMN_SCHEDULE)) {
-          for (const p of arr) {
-            const w = constants.WEEKDAY_VI[p.weekday];
-            seen.add(w);
-          }
+        // Khóa của XSMN_SCHEDULE chính là tên thứ; đủ 7 thứ, mỗi thứ ≥3 đài.
+        const expected = ['Thứ hai', 'Thứ ba', 'Thứ tư', 'Thứ năm', 'Thứ sáu', 'Thứ bảy', 'Chủ nhật'];
+        const keys = Object.keys(constants.XSMN_SCHEDULE);
+        assert(keys.length === 7, `schedule days ${keys.length} ≠ 7`);
+        for (const w of expected) {
+          assert(keys.includes(w), `missing weekday ${w}`);
+          assert(constants.XSMN_SCHEDULE[w].length >= 3, `${w} has <3 provinces`);
         }
-        assert(seen.size === 7, `weekdays covered: ${seen.size}/7`);
+        // weekdayOf phải trả về đúng 1 trong 7 tên trên.
+        assert(expected.includes(constants.weekdayOf(new Date(2026, 0, 5))), 'weekdayOf name mismatch');
       },
     },
     {
       name: 'PT‑05: parser returns null when province table missing',
       test(rng, assert) {
         const html = `<html><body></body></html>`;
-        const result = minhngoc.parseXSMN(html, '2026-01-01');
+        const result = minhngoc.parsePage(html, '01-01-2026');
         assert(result === null, 'should return null for missing table');
       },
     },
@@ -93,46 +99,64 @@ async function main() {
     {
       name: 'PT‑07: mergeMasterdata append/upgrade‑only',
       test(rng, assert) {
+        // mergeMasterdata sống ở lib/masterdata (không phải lib/stats),
+        // trả về { days, report } — incoming phải có day hợp lệ mới được gộp.
         const existing: any[] = [];
         const incoming: any[] = [];
         for (let i = 0; i < 10; i++) {
-          incoming.push({ date: randomDate(rng), source: 'seed' });
+          const d = randomDate(rng);
+          incoming.push({ date: d, source: 'seed', day: { date: d, provinces: [] } });
         }
-        const result = stats.mergeMasterdata(existing, incoming);
-        assert(result.added + result.upgraded + result.skipped === incoming.length,
-          `added ${result.added}+upgraded ${result.upgraded}+skipped ${result.skipped} ≠ incoming ${incoming.length}`);
-        assert(result.ordered.every((d, i) => i === 0 || stats.cmpDate(d.date, result.ordered[i-1].date) >= 0),
+        const result = masterdata.mergeMasterdata(existing, incoming);
+        const r = result.report;
+        assert(r.added + r.upgraded + r.skipped === incoming.length,
+          `added ${r.added}+upgraded ${r.upgraded}+skipped ${r.skipped} ≠ incoming ${incoming.length}`);
+        assert(result.days.every((d, i) => i === 0 || stats.cmpDate(d.date, result.days[i-1].date) >= 0),
           'ordered not monotonic');
       },
     },
     {
       name: 'PT‑08: no future leakage in buildDataset/splitChrono',
       test(rng, assert) {
+        // buildDataset/splitChrono nhận (X, Y) — không phải Dataset —
+        // và split trả về { Xtr, Ytr, Xte, Yte }. Mẫu j ứng với ngày
+        // thứ lookback+j trong dãy đã sort, nên ngày đích của tập train
+        // không bao giờ muộn hơn ngày đích của tập test.
+        const lookback = 10;
         const days: any[] = [];
         for (let i = 0; i < 50; i++) {
-          days.push({ date: randomDate(rng), provinces: [{ province: 'Hồ Chí Minh', prizes: {} }] });
+          const prizes: any = {};
+          for (const [k, c] of Object.entries(constants.PRIZE_COUNTS)) {
+            prizes[k] = Array.from({ length: c }, () => randomLoto(rng));
+          }
+          days.push({ date: randomDate(rng), provinces: [{ province: 'Hồ Chí Minh', prizes }] });
         }
         days.sort((a, b) => stats.cmpDate(a.date, b.date));
-        const dataset = nn.buildDataset(days, 10);
-        const split = nn.splitChrono(dataset, 0.2);
-        for (const trainSample of split.train) {
-          for (const testSample of split.test) {
-            const trainIdx = days.findIndex(d => d.date === trainSample.date);
-            const testIdx = days.findIndex(d => d.date === testSample.date);
-            assert(trainIdx < testIdx, `future leakage: train ${trainSample.date} after test ${testSample.date}`);
-          }
+        const dataset = nn.buildDataset(days, lookback);
+        const split = nn.splitChrono(dataset.X, dataset.Y, 0.2);
+        assert(split.Xtr.length + split.Xte.length === dataset.X.length, 'split loses samples');
+        if (split.Xtr.length > 0 && split.Xte.length > 0) {
+          const nTrain = split.Xtr.length;
+          const lastTrainDate = days[lookback + nTrain - 1].date;
+          const firstTestDate = days[lookback + nTrain].date;
+          assert(stats.cmpDate(lastTrainDate, firstTestDate) <= 0,
+            `future leakage: train ${lastTrainDate} after test ${firstTestDate}`);
         }
       },
     },
     {
       name: 'PT‑09: determinism of MLP given seed',
       test(rng, assert) {
+        // W/b là private — kiểm determinism qua forward() thay vì đọc trọng số.
         const seed = int(rng, 0, 10000);
         const mlp1 = new nn.MLP([100, 64, 100], seed);
         const mlp2 = new nn.MLP([100, 64, 100], seed);
-        for (let i = 0; i < mlp1.W1.length; i++) {
-          assert(mlp1.W1[i] === mlp2.W1[i], `W1 mismatch at ${i}`);
-          assert(mlp1.W2[i] === mlp2.W2[i], `W2 mismatch at ${i}`);
+        const x = Array.from({ length: 100 }, () => rng());
+        const y1 = mlp1.forward(x);
+        const y2 = mlp2.forward(x);
+        assert(y1.length === y2.length, 'output length mismatch');
+        for (let i = 0; i < y1.length; i++) {
+          assert(y1[i] === y2[i], `output mismatch at ${i}: ${y1[i]} vs ${y2[i]}`);
         }
       },
     },
@@ -143,8 +167,15 @@ async function main() {
         const x = Array.from({ length: 10 }, () => rng());
         const y = mlp.forward(x);
         assert(y.every(v => v >= 0 && v <= 1), `output ${y} not in [0,1]`);
-        const loss = mlp.bce(y, x);
-        assert(!isNaN(loss), `bce NaN for y=${y}, x=${x}`);
+        // BCE tính inline (mlp.bce đã bị bỏ) — cùng công thức, kẹp eps như cũ.
+        const eps = 1e-12;
+        let loss = 0;
+        for (let i = 0; i < y.length; i++) {
+          const p = Math.min(1 - eps, Math.max(eps, y[i]));
+          loss += -(x[i] * Math.log(p) + (1 - x[i]) * Math.log(1 - p));
+        }
+        loss /= y.length;
+        assert(!isNaN(loss) && Number.isFinite(loss), `bce not finite: ${loss}`);
       },
     },
     {
@@ -164,13 +195,33 @@ async function main() {
     },
     {
       name: 'PT‑12: scoreForecast math and reconcileOne returns null on future target',
-      test(rng, assert) {
-        const forecast = { numbers: ['01', '02', '03'], targetDate: randomDate(rng) };
-        const today = stats.todayVN();
-        if (stats.cmpDate(forecast.targetDate, today) > 0) {
-          const result = stats.reconcileOne(forecast, []);
-          assert(result === null, `reconcileOne should return null for future target ${forecast.targetDate}`);
-        }
+      async test(rng, assert) {
+        // scoreForecast: toán thuần — 1 trúng / 3 số, truth có 2 số.
+        const m = scoreForecast(['01', '02', '03'], new Set(['02', '99']));
+        assert(m.hits === 1, `hits ${m.hits} ≠ 1`);
+        assert(Math.abs(m.precision - 1 / 3) < 1e-9, `precision ${m.precision} ≠ 1/3`);
+        assert(Math.abs(m.recall - 1 / 2) < 1e-9, `recall ${m.recall} ≠ 1/2`);
+        assert(m.truthSize === 2, `truthSize ${m.truthSize} ≠ 2`);
+        assert(Math.abs(m.baselinePrecision - 0.02) < 1e-9, `baselinePrecision ${m.baselinePrecision} ≠ 0.02`);
+        // reconcileOne thật ở lib/reconcile (async, nhận 1 ForecastEntry):
+        // ngày mục tiêu ở tương lai thì trả null trước khi fetch gì cả.
+        const future = stats.addDays(stats.todayVN(), 30);
+        const entry: any = {
+          id: 'pt12',
+          createdAt: new Date().toISOString(),
+          targetDate: future,
+          mien: 'nam',
+          model: 'mlp',
+          modelVersion: 'test',
+          mode: 'shadow',
+          k: 2,
+          params: {},
+          dataRange: {},
+          numbers: ['01', '02'],
+          status: 'pending',
+        };
+        const result = await reconcile.reconcileOne(entry);
+        assert(result === null, `reconcileOne should return null for future target ${future}`);
       },
     },
   ];

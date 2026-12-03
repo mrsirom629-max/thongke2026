@@ -62,7 +62,7 @@ export async function runProps(
   seed: number,
   props: Array<{
     name: string;
-    test: (rng: () => number, assert: (cond: boolean, msg: string) => void) => void;
+    test: (rng: () => number, assert: (cond: boolean, msg: string) => void) => void | Promise<void>;
   }>,
   iterations = 1000,
 ): Promise<{ passed: string[]; failed: Array<{ name: string; error: string }> }> {
@@ -82,7 +82,7 @@ export async function runProps(
     };
     try {
       for (let i = 0; i < iterations; i++) {
-        prop.test(mulberry32(seed + i), assert);
+        await prop.test(mulberry32(seed + i), assert);
       }
       if (ok) passed.push(prop.name);
     } catch (e: any) {
