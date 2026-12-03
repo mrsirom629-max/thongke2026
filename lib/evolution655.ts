@@ -45,6 +45,8 @@ export interface EvoEntry {
   meanHits: number | null;
 }
 
+export type UserNumStat = { number: number; count: number };
+
 export function entrySource(e: EvoEntry): 'user' | 'system' {
   return e.source ?? 'system';
 }
@@ -84,7 +86,7 @@ export function sourceComparison(entries: EvoEntry[]): { user: number; system: n
   };
 }
 
-export function userNumberStats(entries: EvoEntry[]): { number: number; count: number }[] {
+export function userNumberStats(entries: EvoEntry[]): UserNumStat[] {
   const done = entries.filter(e => e.status === 'done' && entrySource(e) === 'user');
   const map = new Map<number, number>();
   for (const e of done) {
