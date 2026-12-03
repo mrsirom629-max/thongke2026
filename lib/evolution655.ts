@@ -1,3 +1,137 @@
+/**
+ * Vòng lặp TỰ TIẾN HÓA cho hệ NN + Solver Power 6/55:
+ *   gợi ý → so sánh với kết quả thật → cải tiến thuật toán.
+ *
+ * TRUNG THỰC: các kỳ quay độc lập ngẫu nhiên nên "độ chính xác" của mọi hệ
+ * thống đều tiệm cận về kỳ vọng ngẫu nhiên (hits TB/vé = 36/55 ≈ 0.65).
+ * Vòng lặp này (1) chứng minh điều đó bằng dữ liệu thật, và (2) cải tiến
+ * những gì cải tiến được: loss của NN, chất lượng objective của solver,
+ * độ bao phủ danh mục vé.
+ */
+import type { PowerDraw } from './vietlott';
+
+export const EVO_KEY = 'p65-evo-v1';
+
+/** Kỳ vọng số trúng/vé (6 số) của việc chọn ngẫu nhiên: 6*6/55. */
+export const BASELINE_MEAN_HITS = 36 / 55; // ≈ 0.6545
+
+/** Xác suất 1 số cụ thể trúng trong 1 kỳ: 6/55. */
+export const PLAYBOOK_BASELINE = 6 / 55; // ≈ 0.109
+
+export interface SolverConfig {
+  lookback: number;
+  hidden: number;
+  epochs: number;
+  tickets: number;
+  lambda: number;
+}
+
+export interface EvoEntry {
+  id: string;
+  /** 'user' = anh tự chọn số, 'system' = máy gợi ý (NN+Solver). Entry cũ thiếu trường này = 'system'. */
+  source: 'user' | 'system';
+  /** Ngày kỳ cần đối chiếu (backtest) — hoặc rỗng nếu chờ "kỳ sau afterDate". */
+  targetDate: string;
+  afterDate: string;
+  ky: string;
+  config: SolverConfig;
+  tickets: number[][];
+  totalScore: number;
+  coverage: number;
+  createdAt: number;
+  status: 'pending' | 'done';
+  actual: number[] | null;
+  hits: number[] | null;
+  meanHits: number | null;
+}
+
+export function entrySource(e: EvoEntry): 'user' | 'system' {
+  return e.source ?? 'system';
+}
+
+export function configSignature(cfg: SolverConfig): string {
+  return `L${cfg.lookback} H${cfg.hidden} E${cfg.epochs} T${cfg.tickets} λ${cfg.lambda}`;
+}
+
+export function loadEvoEntries(): EvoEntry[] {
+  try {
+    const raw = localStorage.getItem(EVO_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveEvoEntries(entries: EvoEntry[]): void {
+  try {
+    localStorage.setItem(EVO_KEY, JSON.stringify(entries));
+  } catch {}
+}
+
+export function reconcileEntry(entry: EvoEntry, actual: number[]): EvoEntry {
+  const hits = entry.tickets.map(t => t.filter(n => actual.includes(n)).length);
+  const meanHits = hits.reduce((a, b) => a + b, 0) / hits.length;
+  return { ...entry, status: 'done', actual, hits, meanHits };
+}
+
+export function sourceComparison(entries: EvoEntry[]): { user: number; system: number } {
+  const done = entries.filter(e => e.status === 'done' && e.meanHits !== null);
+  const user = done.filter(e => entrySource(e) === 'user').map(e => e.meanHits!);
+  const system = done.filter(e => entrySource(e) === 'system').map(e => e.meanHits!);
+  return {
+    user: user.length ? user.reduce((a, b) => a + b, 0) / user.length : 0,
+    system: system.length ? system.reduce((a, b) => a + b, 0) / system.length : 0,
+  };
+}
+
+export function userNumberStats(entries: EvoEntry[]): { number: number; count: number }[] {
+  const done = entries.filter(e => e.status === 'done' && entrySource(e) === 'user');
+  const map = new Map<number, number>();
+  for (const e of done) {
+    for (const t of e.tickets) {
+      for (const n of t) map.set(n, (map.get(n) || 0) + 1);
+    }
+  }
+  return Array.from(map.entries()).map(([number, count]) => ({ number, count }));
+}
+
+export function playbookScores(entries: EvoEntry[]): { config: string; score: number }[] {
+  const done = entries.filter(e => e.status === 'done');
+  const byConfig = new Map<string, number[]>();
+  for (const e of done) {
+    const sig = configSignature(e.config);
+    const arr = byConfig.get(sig) || [];
+    arr.push(e.totalScore);
+    byConfig.set(sig, arr);
+  }
+  return Array.from(byConfig.entries()).map(([config, scores]) => ({
+    config,
+    score: scores.reduce((a, b) => a + b, 0) / scores.length,
+  }));
+}
+
+export function aggregateByConfig(entries: EvoEntry[]): Array<{ sig: string; meanObjective: number; meanCoverage: number }> {
+  const done = entries.filter(e => e.status === 'done');
+  const map = new Map<string, { objs: number[]; covs: number[] }>();
+  for (const e of done) {
+    const sig = configSignature(e.config);
+    const cur = map.get(sig) || { objs: [], covs: [] };
+    cur.objs.push(e.totalScore);
+    cur.covs.push(e.coverage);
+    map.set(sig, cur);
+  }
+  return Array.from(map.entries()).map(([sig, { objs, covs }]) => ({
+    sig,
+    meanObjective: objs.length ? objs.reduce((a, b) => a + b, 0) / objs.length : 0,
+    meanCoverage: covs.length ? covs.reduce((a, b) => a + b, 0) / covs.length : 0,
+  }));
+}
+
+// Helper functions
+function avg(arr: number[]): number {
+  return arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+}
+
 /** Gợi ý cải tiến dựa trên dữ liệu đã đối chiếu. */
 export function evolutionAdvice(entries: EvoEntry[]): string[] {  const done = entries.filter((e) => e.status === 'done' && e.meanHits !== null);
   const tips: string[] = [];
