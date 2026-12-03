@@ -15,9 +15,6 @@ export const EVO_KEY = 'p65-evo-v1';
 /** Kỳ vọng số trúng/vé (6 số) của việc chọn ngẫu nhiên: 6*6/55. */
 export const BASELINE_MEAN_HITS = 36 / 55; // ≈ 0.6545
 
-/** Xác suất 1 số cụ thể trúng trong 1 kỳ: 6/55. */
-export const PLAYBOOK_BASELINE = 6 / 55; // ≈ 0.109
-
 export interface SolverConfig {
   lookback: number;
   hidden: number;
@@ -45,95 +42,104 @@ export interface EvoEntry {
   meanHits: number | null;
 }
 
+/** Xác suất 1 số cụ thể trúng trong 1 kỳ: 6/55. */
+export const PLAYBOOK_BASELINE = 6 / 55; // ≈ 0.109
+
 export function entrySource(e: EvoEntry): 'user' | 'system' {
   return e.source ?? 'system';
 }
 
-export function configSignature(cfg: SolverConfig): string {
-  return `L${cfg.lookback} H${cfg.hidden} E${cfg.epochs} T${cfg.tickets} λ${cfg.lambda}`;
-}
+const dateKey = (s: string) => s.split('-').reverse().join('');
 
 export function loadEvoEntries(): EvoEntry[] {
   try {
     const raw = localStorage.getItem(EVO_KEY);
-    return raw ? JSON.parse(raw) : [];
+    if (!raw) return [];
+    const arr = JSON.parse(raw) as EvoEntry[];
+    return Array.isArray(arr) ? arr : [];
   } catch {
     return [];
   }
 }
 
-export function saveEvoEntries(entries: EvoEntry[]): void {
+export function saveEvoEntries(list: EvoEntry[]): void {
   try {
-    localStorage.setItem(EVO_KEY, JSON.stringify(entries));
-  } catch {}
+    localStorage.setItem(EVO_KEY, JSON.stringify(list));
+  } catch {
+    /* bỏ qua */
+  }
 }
 
-export function reconcileEntry(entry: EvoEntry, actual: number[]): EvoEntry {
-  const hits = entry.tickets.map(t => t.filter(n => actual.includes(n)).length);
-  const meanHits = hits.reduce((a, b) => a + b, 0) / hits.length;
-  return { ...entry, status: 'done', actual, hits, meanHits };
+function avg(xs: number[]): number {
+  return xs.length === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / xs.length;
 }
 
-export function sourceComparison(entries: EvoEntry[]): { user: number; system: number } {
-  const done = entries.filter(e => e.status === 'done' && e.meanHits !== null);
-  const user = done.filter(e => entrySource(e) === 'user').map(e => e.meanHits!);
-  const system = done.filter(e => entrySource(e) === 'system').map(e => e.meanHits!);
+/**
+ * Đối chiếu 1 gợi ý với KQ thật trong dữ liệu đã tải.
+ * Trả về entry nguyên trạng nếu chưa có KQ (vẫn pending).
+ */
+export function reconcileEntry(e: EvoEntry, draws: PowerDraw[]): EvoEntry {
+  if (e.status === 'done') return e;
+  let actual: PowerDraw | undefined;
+  if (e.targetDate) {
+    actual = draws.find((d) => d.date === e.targetDate);
+  } else if (e.afterDate) {
+    const cands = draws
+      .filter((d) => dateKey(d.date) > dateKey(e.afterDate))
+      .sort((a, b) => (dateKey(a.date) < dateKey(b.date) ? -1 : 1));
+    actual = cands[0];
+  }
+  if (!actual) return e;
+  const hits = e.tickets.map((t) => t.filter((n) => actual!.numbers.includes(n)).length);
   return {
-    user: user.length ? user.reduce((a, b) => a + b, 0) / user.length : 0,
-    system: system.length ? system.reduce((a, b) => a + b, 0) / system.length : 0,
+    ...e,
+    status: 'done',
+    ky: actual.ky,
+    actual: actual.numbers.slice(),
+    hits,
+    meanHits: avg(hits),
   };
 }
 
-export function userNumberStats(entries: EvoEntry[]): { number: number; count: number }[] {
-  const done = entries.filter(e => e.status === 'done' && entrySource(e) === 'user');
-  const map = new Map<number, number>();
-  for (const e of done) {
-    for (const t of e.tickets) {
-      for (const n of t) map.set(n, (map.get(n) || 0) + 1);
-    }
-  }
-  return Array.from(map.entries()).map(([number, count]) => ({ number, count }));
+export function configSignature(c: SolverConfig): string {
+  return `LB${c.lookback}-H${c.hidden}-E${c.epochs}-K${c.tickets}-λ${c.lambda}`;
 }
 
-export function playbookScores(entries: EvoEntry[]): { config: string; score: number }[] {
-  const done = entries.filter(e => e.status === 'done');
-  const byConfig = new Map<string, number[]>();
-  for (const e of done) {
+export interface ConfigAgg {
+  config: SolverConfig;
+  sig: string;
+  n: number;
+  meanHits: number | null;
+  meanCoverage: number;
+  meanObjective: number;
+}
+
+/** Tổng hợp theo phiên bản cấu hình — để so sánh "thuật toán nào tốt hơn". */
+export function aggregateByConfig(entries: EvoEntry[]): ConfigAgg[] {
+  const map = new Map<string, { config: SolverConfig; list: EvoEntry[] }>();
+  for (const e of entries) {
     const sig = configSignature(e.config);
-    const arr = byConfig.get(sig) || [];
-    arr.push(e.totalScore);
-    byConfig.set(sig, arr);
+    if (!map.has(sig)) map.set(sig, { config: e.config, list: [] });
+    map.get(sig)!.list.push(e);
   }
-  return Array.from(byConfig.entries()).map(([config, scores]) => ({
-    config,
-    score: scores.reduce((a, b) => a + b, 0) / scores.length,
-  }));
-}
-
-export function aggregateByConfig(entries: EvoEntry[]): Array<{ sig: string; meanObjective: number; meanCoverage: number }> {
-  const done = entries.filter(e => e.status === 'done');
-  const map = new Map<string, { objs: number[]; covs: number[] }>();
-  for (const e of done) {
-    const sig = configSignature(e.config);
-    const cur = map.get(sig) || { objs: [], covs: [] };
-    cur.objs.push(e.totalScore);
-    cur.covs.push(e.coverage);
-    map.set(sig, cur);
-  }
-  return Array.from(map.entries()).map(([sig, { objs, covs }]) => ({
-    sig,
-    meanObjective: objs.length ? objs.reduce((a, b) => a + b, 0) / objs.length : 0,
-    meanCoverage: covs.length ? covs.reduce((a, b) => a + b, 0) / covs.length : 0,
-  }));
-}
-
-// Helper functions
-function avg(arr: number[]): number {
-  return arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+  const out: ConfigAgg[] = [];
+  map.forEach(({ config, list }) => {
+    const done = list.filter((e) => e.status === 'done' && e.meanHits !== null);
+    out.push({
+      config,
+      sig: configSignature(config),
+      n: list.length,
+      meanHits: done.length > 0 ? avg(done.map((e) => e.meanHits!)) : null,
+      meanCoverage: avg(list.map((e) => e.coverage)),
+      meanObjective: avg(list.map((e) => e.totalScore)),
+    });
+  });
+  out.sort((a, b) => b.meanObjective - a.meanObjective);
+  return out;
 }
 
 /** Gợi ý cải tiến dựa trên dữ liệu đã đối chiếu. */
-export function evolutionAdvice(entries: EvoEntry[]): string[] {  const done = entries.filter((e) => e.status === 'done' && e.meanHits !== null);
+export function evolutionAdvice(entries: EvoEntry[]): string[] {  const done = entries.filter((e) => e.status === 'done');
   const tips: string[] = [];
   if (done.length === 0) {
     tips.push('Chưa có bản ghi nào được đối chiếu — hãy chạy backtest vài kỳ để bắt đầu vòng lặp.');
@@ -171,4 +177,75 @@ export function evolutionAdvice(entries: EvoEntry[]): string[] {  const done = e
     );
   }
   return tips;
+}
+
+/* ── Sổ tay của người dùng: ghi nhận & so sánh ───────────────── */
+
+export interface UserNumStat {
+  n: number;
+  picks: number;
+  hits: number;
+  hitRate: number;
+}
+
+/**
+ * Phong độ từng số mà ANH đã chọn (chỉ tính các bản ghi đã đối chiếu):
+ * picks = số kỳ anh đưa số đó vào vé, hits = số kỳ nó trúng thật.
+ */
+export function userNumberStats(entries: EvoEntry[]): UserNumStat[] {
+  const map = new Map<number, { picks: number; hits: number }>();
+  for (const e of entries) {
+    if (entrySource(e) !== 'user' || e.status !== 'done' || !e.actual) continue;
+    const actualSet = new Set(e.actual);
+    const distinct = new Set<number>();
+    for (const t of e.tickets) for (const n of t) distinct.add(n);
+    distinct.forEach((n) => {
+      const s = map.get(n) ?? { picks: 0, hits: 0 };
+      s.picks++;
+      if (actualSet.has(n)) s.hits++;
+      map.set(n, s);
+    });
+  }
+  const out: UserNumStat[] = [];
+  map.forEach((s, n) => {
+    out.push({ n, picks: s.picks, hits: s.hits, hitRate: s.hits / s.picks });
+  });
+  out.sort((a, b) => b.picks - a.picks || b.hitRate - a.hitRate);
+  return out;
+}
+
+export interface SourceAgg {
+  n: number;
+  tickets: number;
+  meanHits: number | null;
+}
+
+/** So sánh "anh vs máy": mỗi bên bao nhiêu bản ghi, trúng TB/vé bao nhiêu. */
+export function sourceComparison(entries: EvoEntry[]): { user: SourceAgg; system: SourceAgg } {
+  const agg = (src: 'user' | 'system'): SourceAgg => {
+    const d = entries.filter(
+      (e) => entrySource(e) === src && e.status === 'done' && e.meanHits !== null,
+    );
+    return {
+      n: d.length,
+      tickets: d.reduce((a, e) => a + e.tickets.length, 0),
+      meanHits: d.length > 0 ? avg(d.map((e) => e.meanHits!)) : null,
+    };
+  };
+  return { user: agg('user'), system: agg('system') };
+}
+
+/**
+ * Điểm số cho solver từ sổ tay của anh: số nào "hợp tay"
+ * (tỉ lệ trúng khi chọn cao hơn kỳ vọng 6/55) được cộng điểm,
+ * số "lệch tay" bị trừ điểm — kẹp trong [0.2, 2].
+ * Đây là cách hệ thống "ghi nhận tối ưu" cho các kỳ tiếp theo.
+ */
+export function playbookScores(stats: UserNumStat[]): number[] {
+  const scores = new Array(55).fill(1);
+  for (const s of stats) {
+    const edge = (s.hitRate - PLAYBOOK_BASELINE) * 6;
+    scores[s.n - 1] = Math.min(2, Math.max(0.2, 1 + edge));
+  }
+  return scores;
 }
