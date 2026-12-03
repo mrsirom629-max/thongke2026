@@ -24,7 +24,7 @@ dữ liệu mẫu offline).
 ## Cấu trúc
 
 ```
-xs-thong-ke/
+thongke2026/
 ├── app/
 │   ├── page.tsx            # Trang kết quả (mẫu Excel)
 │   ├── thong-ke/page.tsx   # Trang thống kê
@@ -69,7 +69,7 @@ npm run seed
 ## Đẩy lên GitHub
 
 ```bash
-cd xs-thong-ke
+cd thongke2026
 git init
 git add .
 git commit -m "Thống kê XSMN theo mẫu + lab mạng nơ-ron"
